@@ -96,85 +96,20 @@ When `kvm.py agent` runs in the background under `launchd`, macOS requires **Inp
 3. Click **`+`**, press **`Cmd+Shift+G`**, paste the exact `realpath` path, and toggle it **ON**.
 
 ### 4. Make the Hub & Agent Permanent on Your Primary Mac
-Create two `LaunchAgent` plists in `~/Library/LaunchAgents/` (adjusting the paths to your repo and `which python3`):
+Run the included installer script to create and load both `LaunchAgent`s (`com.local.softvidswitch.server` and `com.local.softvidswitch.agent`) so they start automatically on login:
 
-**`~/Library/LaunchAgents/com.local.softvidswitch.server.plist`**:
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.local.softvidswitch.server</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/opt/homebrew/bin/python3</string>
-    <string>/path/to/softvidswitch/kvm.py</string>
-    <string>server</string>
-    <string>--port</string>
-    <string>8766</string>
-    <string>--local-ddc</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/tmp/softvidswitch-server.log</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/softvidswitch-server.err</string>
-</dict>
-</plist>
-```
-
-**`~/Library/LaunchAgents/com.local.softvidswitch.agent.plist`**:
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.local.softvidswitch.agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/opt/homebrew/bin/python3</string>
-    <string>/path/to/softvidswitch/kvm.py</string>
-    <string>agent</string>
-    <string>--server</string>
-    <string>http://127.0.0.1:8766</string>
-    <string>-c</string>
-    <string>1</string>
-    <string>-i</string>
-    <string>dp</string>
-    <string>--name</string>
-    <string>Mac Studio</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>/tmp/softvidswitch-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>/tmp/softvidswitch-agent.err</string>
-</dict>
-</plist>
-```
-
-Load both:
 ```bash
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.local.softvidswitch.server.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.local.softvidswitch.agent.plist
+./install-hub.sh
+```
+
+Optional flags if you want to customize port, channel, video input, label, or auth token:
+```bash
+./install-hub.sh --port 8766 --channel 1 --input dp --name "Mac Studio" --token "my-secret"
+```
+
+To stop and remove both `LaunchAgent`s cleanly anytime:
+```bash
+./uninstall-hub.sh
 ```
 
 ---
