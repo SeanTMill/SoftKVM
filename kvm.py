@@ -22,6 +22,7 @@ import pathlib
 import queue
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -34,12 +35,28 @@ from typing import Dict, List, Optional, Set
 import ddc_macos
 import logi_hidpp
 
-# Default 3-Mac desk mapping (override via CLI if needed)
+# Generic 3-Mac defaults (override via hosts.json next to kvm.py or --config)
 DEFAULT_HOSTS = {
-    1: {"name": "Mac Studio", "input": "dp", "subtitle": "DisplayPort · Ch 1"},
-    2: {"name": "Work Air", "input": "usbc", "subtitle": "USB-C · Ch 2"},
-    3: {"name": "Personal Air", "input": "hdmi", "subtitle": "HDMI · Ch 3"},
+    1: {"name": "Mac 1", "input": "dp", "subtitle": "DisplayPort · Ch 1"},
+    2: {"name": "Mac 2", "input": "usbc", "subtitle": "USB-C · Ch 2"},
+    3: {"name": "Mac 3", "input": "hdmi", "subtitle": "HDMI · Ch 3"},
 }
+
+
+def load_hosts_config(config_path: Optional[str] = None) -> Dict[int, dict]:
+    """Load channel -> host mapping from --config or sibling hosts.json."""
+    path = pathlib.Path(config_path) if config_path else (pathlib.Path(__file__).resolve().parent / "hosts.json")
+    if not path.is_file():
+        return {k: dict(v) for k, v in DEFAULT_HOSTS.items()}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    hosts: Dict[int, dict] = {}
+    for k, v in raw.items():
+        ch = int(k)
+        inp = str(v.get("input", "dp"))
+        name = str(v.get("name", f"Mac {ch}"))
+        sub = str(v.get("subtitle") or f"{inp.upper()} · Ch {ch}")
+        hosts[ch] = {"name": name, "input": inp, "subtitle": sub}
+    return hosts or {k: dict(v) for k, v in DEFAULT_HOSTS.items()}
 
 # ---------------------------------------------------------------------------
 # Event-driven IORegistry watcher (IOServiceAddMatchingNotification)
@@ -157,6 +174,30 @@ def _reg_int(service: int, key: str) -> int:
 
 def _ts() -> str:
     return time.strftime("%H:%M:%S")
+
+
+def _wake_display() -> None:
+    """Declare user activity to wake a locked/sleeping Mac's external display signal."""
+    try:
+        subprocess.run(["caffeinate", "-u", "-t", "5"], capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+
+def _set_ddc_with_retry(
+    val: int,
+    backend: str,
+    display_name: str,
+    wake: bool = False,
+) -> str:
+    if wake:
+        _wake_display()
+        time.sleep(0.35)
+    try:
+        return ddc_macos.set_input(val, backend=backend, display_name=display_name)
+    except Exception:
+        time.sleep(0.35)
+        return ddc_macos.set_input(val, backend=backend, display_name=display_name)
 
 
 def _local_ip() -> str:
@@ -516,12 +557,20 @@ if (TOKEN) {
 """
 
 
-def _build_agent_zip(server_url: str, token: str = "") -> bytes:
-    """Build an in-memory .zip bundle for MacBook Air clients with LaunchAgent installer."""
+def _build_agent_zip(server_url: str, hosts: Dict[int, dict], token: str = "") -> bytes:
+    """Build an in-memory .zip bundle for client Macs with LaunchAgent installer."""
     src_dir = pathlib.Path(__file__).resolve().parent
-    token_flag = f" --token '{token}'" if token else ""
     token_plist = (
         f"    <string>--token</string>\n    <string>{token}</string>\n" if token else ""
+    )
+
+    menu_lines = "\n".join(
+        f'  echo "  {ch}) {info["name"]} ({info["subtitle"]})"'
+        for ch, info in sorted(hosts.items())
+    )
+    case_lines = "\n".join(
+        f'  {ch}) INPUT="{info["input"]}"; NAME="{info["name"]}" ;;'
+        for ch, info in sorted(hosts.items())
     )
 
     install_sh = f"""#!/usr/bin/env bash
@@ -533,25 +582,21 @@ PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/com.local.softvidswitch.agent.plist"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-echo "=== SoftVidSwitch Mac Agent Installer ==="
+echo "=== SoftKVM Mac Agent Installer ==="
 echo "Hub server: $SERVER_URL"
 echo ""
 
 CHANNEL="${{1:-}}"
 if [[ -z "$CHANNEL" ]]; then
   echo "Which computer is this?"
-  echo "  1) Mac Studio   (DisplayPort · Channel 1)"
-  echo "  2) Work Air     (USB-C       · Channel 2)"
-  echo "  3) Personal Air (HDMI        · Channel 3)"
-  read -r -p "Enter 1, 2, or 3 [2]: " CHANNEL
+{menu_lines}
+  read -r -p "Enter channel number [2]: " CHANNEL
   CHANNEL="${{CHANNEL:-2}}"
 fi
 
 case "$CHANNEL" in
-  1) INPUT="dp";   NAME="Mac Studio" ;;
-  2) INPUT="usbc"; NAME="Work Air" ;;
-  3) INPUT="hdmi"; NAME="Personal Air" ;;
-  *) echo "Invalid channel: $CHANNEL (expected 1, 2, or 3)" >&2; exit 1 ;;
+{case_lines}
+  *) echo "Invalid channel: $CHANNEL" >&2; exit 1 ;;
 esac
 
 PYTHON_BIN="$(command -v python3)"
@@ -708,7 +753,7 @@ class FastHTTPServer(ThreadingHTTPServer):
 
 
 def cmd_server(args: argparse.Namespace) -> int:
-    hosts = {k: dict(v) for k, v in DEFAULT_HOSTS.items()}
+    hosts = load_hosts_config(args.config)
     hub = KVMHubState(hosts=hosts, token=args.token or "")
     html_bytes = IPAD_HTML.replace("__HOSTS_JSON__", json.dumps(hosts)).encode("utf-8")
 
@@ -755,7 +800,7 @@ def cmd_server(args: argparse.Namespace) -> int:
 
             if parsed.path == "/download/softvidswitch-agent.zip":
                 host_hdr = self.headers.get("Host") or f"{_local_ip()}:{args.port}"
-                bundle = _build_agent_zip(f"http://{host_hdr}", token=hub.token)
+                bundle = _build_agent_zip(f"http://{host_hdr}", hosts=hosts, token=hub.token)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/zip")
                 self.send_header("Content-Disposition", 'attachment; filename="softvidswitch-agent.zip"')
@@ -830,7 +875,7 @@ def cmd_server(args: argparse.Namespace) -> int:
                 def _do_ddc():
                     try:
                         val = ddc_macos.parse_input(payload["input"])
-                        used = ddc_macos.set_input(val, backend=args.backend, display_name=args.display)
+                        used = _set_ddc_with_retry(val, backend=args.backend, display_name=args.display, wake=False)
                         print(f"[{_ts()}] Local DDC switched {args.display} -> {payload['input']} [via {used}]", flush=True)
                     except Exception as exc:
                         print(f"[{_ts()}] Local DDC error: {exc}", file=sys.stderr, flush=True)
@@ -890,16 +935,28 @@ def cmd_agent(args: argparse.Namespace) -> int:
             if now - last_hub_switch_to_us[0] < 5.0 or now - last_post[0] < 3.0:
                 return
             last_post[0] = now
-            print(f"[{_ts()}] Keyboard arrived ({label}) -> triggering hub switch to ch {my_ch}", flush=True)
+            print(f"[{_ts()}] Keyboard arrived ({label}) -> waking display & triggering hub switch to ch {my_ch}", flush=True)
             if args.dry_run:
                 return
+            # 1. Immediately wake display (crucial if Mac was locked/asleep) and pull monitor locally
             try:
-                headers = {"X-KVM-Token": args.token} if args.token else {}
-                req = urllib.request.Request(f"{base}/switch/{my_ch}", method="POST", headers=headers)
-                with urllib.request.urlopen(req, timeout=5) as r:
-                    r.read()
+                used = _set_ddc_with_retry(my_input_val, backend=args.backend, display_name=args.display, wake=True)
+                print(f"[{_ts()}] Local wake+DDC switched {args.display} -> {args.input} [via {used}]", flush=True)
             except Exception as exc:
-                print(f"[{_ts()}] Hub trigger error: {exc}", file=sys.stderr, flush=True)
+                print(f"[{_ts()}] Local wake+DDC warning: {exc}", file=sys.stderr, flush=True)
+            # 2. Notify hub with retries (handles Wi-Fi still waking from clamshell sleep)
+            headers = {"X-KVM-Token": args.token} if args.token else {}
+            for attempt in range(5):
+                try:
+                    req = urllib.request.Request(f"{base}/switch/{my_ch}", method="POST", headers=headers)
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        r.read()
+                    return
+                except Exception as exc:
+                    if attempt < 4:
+                        time.sleep(0.8)
+                    else:
+                        print(f"[{_ts()}] Hub trigger error after retries: {exc}", file=sys.stderr, flush=True)
 
         def _drain(iterator: int):
             seen: Set[str] = set()
@@ -1002,19 +1059,20 @@ def cmd_agent(args: argparse.Namespace) -> int:
                                 except Exception as exc:
                                     print(f"[{_ts()}] DDC error: {exc}", file=sys.stderr, flush=True)
                     else:
-                        # This Mac is the destination — pull monitor to our input!
+                        # This Mac is the destination — wake display (if locked/asleep) & pull monitor!
                         last_hub_switch_to_us[0] = time.monotonic()
                         if args.dry_run:
                             print(
-                                f"[{_ts()}] [dry-run] Destination is us (ch {my_ch}) -> would switch monitor to {args.input}",
+                                f"[{_ts()}] [dry-run] Destination is us (ch {my_ch}) -> would wake & switch monitor to {args.input}",
                                 flush=True,
                             )
                         else:
                             try:
-                                used = ddc_macos.set_input(
+                                used = _set_ddc_with_retry(
                                     my_input_val,
                                     backend=args.backend,
                                     display_name=args.display,
+                                    wake=True,
                                 )
                                 print(
                                     f"[{_ts()}] Destination is us (ch {my_ch}) -> switched monitor to {args.input} [via {used}]",
@@ -1066,9 +1124,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_w.add_argument("--dry-run", action="store_true", help="Log connect events without switching monitor")
     p_w.add_argument("-v", "--verbose", action="store_true", help="Also log Bluetooth disconnects")
 
-    p_srv = sub.add_parser("server", help="Run LAN KVM hub + iPad mini touch console (on Mac Studio)")
+    p_srv = sub.add_parser("server", help="Run LAN KVM hub + iPad mini touch console (on primary Mac)")
     p_srv.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
-    p_srv.add_argument("--port", type=int, default=8765, help="Port (default: 8765)")
+    p_srv.add_argument("--port", type=int, default=8766, help="Port (default: 8766)")
+    p_srv.add_argument("--config", help="Optional path to hosts.json (default: ./hosts.json if present)")
     p_srv.add_argument("--token", default="", help="Optional shared secret token")
     p_srv.add_argument("--local-ddc", action="store_true", help="Also fire DDC/CI directly from this host on switch")
     p_srv.add_argument("--dry-run", action="store_true", help="Do not fire local DDC/CI")

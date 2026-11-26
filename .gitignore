@@ -6,3 +6,4 @@ __pycache__/
 *.err
 .env
 config.local.json
+hosts.json

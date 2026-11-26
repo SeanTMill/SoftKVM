@@ -1,0 +1,5 @@
+{
+  "1": { "name": "Mac 1", "input": "dp",   "subtitle": "DisplayPort · Ch 1" },
+  "2": { "name": "Mac 2", "input": "usbc", "subtitle": "USB-C · Ch 2" },
+  "3": { "name": "Mac 3", "input": "hdmi", "subtitle": "HDMI · Ch 3" }
+}

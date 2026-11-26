@@ -56,33 +56,33 @@ Out of the box, the defaults match a 3-Mac setup sharing a **Lenovo L32p-30** 4K
 
 ## Quick Start
 
-### 1. Start the Hub on Your Primary Mac
-Clone this repo on the Mac that stays on your desk (e.g., a Mac Studio or desktop Mac) and start the hub:
+### 1. Configure & Install the Hub on Your Primary Mac
+Download the latest release `.zip` (or `git clone`) on the Mac that stays on your desk, then run the interactive installer:
 
 ```bash
-git clone <your-repo-url> softvidswitch
-cd softvidswitch
-python3 kvm.py server --port 8766 --local-ddc
+./install-hub.sh
 ```
-It will print your LAN URL, e.g.:
-```text
-SoftVidSwitch server listening on http://192.168.1.50:8766/
-```
-*(Optional: add `--token your-secret` to require a shared secret on API/SSE requests.)*
+
+The installer will:
+- Ask for your **3 computer names** and **video inputs** (`dp`, `usbc`, `hdmi`, or numeric VCP `0x60` values) and save them to `hosts.json` (gitignored).
+- Install and start permanent macOS `LaunchAgent`s for both the hub server (`:8766`) and this Mac's local agent so they auto-start at login.
+- Print your exact `python3` binary path for macOS permissions.
+
+*(Run `./install-hub.sh --reconfigure` anytime to edit your host names/inputs, `./install-hub.sh --port 8766 --token my-secret` to set a custom port/token, or `./uninstall-hub.sh` to stop and remove both LaunchAgents. You can also test manually without installing LaunchAgents via `python3 kvm.py server --port 8766 --local-ddc`.)*
 
 > **macOS Firewall Note**: If the macOS Application Firewall is enabled (*System Settings → Network → Firewall*), make sure **Python** is set to **Allow incoming connections** so your other Macs, iPad, or phone can reach the hub.
 
 ### 2. Install the Agent on Your Other Macs (One-Click `.zip`)
-On each additional Mac (e.g., Work MacBook Air, Personal MacBook Air):
+On each additional Mac:
 1. Open **`http://<hub-ip>:8766/`** in Safari or Chrome.
-2. Click **⬇ Download Mac Agent (.zip)** in the bottom-right corner.
+2. Click **⬇ Download Mac Agent (.zip)** in the bottom-right corner — the server dynamically bundles your `hosts.json` names/inputs and hub URL into the installer.
 3. Unzip `softvidswitch-agent.zip` and run:
    ```bash
    cd ~/Downloads/softvidswitch-agent
    ./install-agent.sh
    ```
-   - Choose which channel (`1`, `2`, or `3`) this Mac is on.
-   - The installer copies the 3 Python files into `~/.local/share/softvidswitch` (no `sudo` needed), pre-fills your hub's URL, and installs + starts a macOS `LaunchAgent` (`~/Library/LaunchAgents/com.local.softvidswitch.agent.plist`) so it runs automatically at login.
+   - Pick which computer/channel this Mac is from your configured list.
+   - Copies the 3 Python files into `~/.local/share/softvidswitch` (no `sudo` needed) and installs + starts a macOS `LaunchAgent` (`~/Library/LaunchAgents/com.local.softvidswitch.agent.plist`).
    - To uninstall cleanly anytime: `./uninstall-agent.sh`.
 
 ### 3. Grant Input Monitoring Permission (For `LaunchAgent` HID++ Switching)
@@ -95,22 +95,7 @@ When `kvm.py agent` runs in the background under `launchd`, macOS requires **Inp
 2. Open **System Settings → Privacy & Security → Input Monitoring**.
 3. Click **`+`**, press **`Cmd+Shift+G`**, paste the exact `realpath` path, and toggle it **ON**.
 
-### 4. Make the Hub & Agent Permanent on Your Primary Mac
-Run the included installer script to create and load both `LaunchAgent`s (`com.local.softvidswitch.server` and `com.local.softvidswitch.agent`) so they start automatically on login:
-
-```bash
-./install-hub.sh
-```
-
-Optional flags if you want to customize port, channel, video input, label, or auth token:
-```bash
-./install-hub.sh --port 8766 --channel 1 --input dp --name "Mac Studio" --token "my-secret"
-```
-
-To stop and remove both `LaunchAgent`s cleanly anytime:
-```bash
-./uninstall-hub.sh
-```
+> **Laptop Battery Tip**: On MacBooks, enable **System Settings → Battery → Options… → Prevent automatic sleeping on power adapter when the display is off** so the agent stays connected while the screen is locked.
 
 ---
 
@@ -192,6 +177,15 @@ ioreg -r -c IOHIDDevice -l | grep -E 'Product"|ProductID|VendorID|Transport|Devi
 4. **`HTTPServer` startup stall**: Python's default `HTTPServer.server_bind()` calls `socket.getfqdn()`, which can block for seconds on macOS. Keep `FastHTTPServer` overriding `server_bind()`.
 5. **`launchd` `PATH`**: Always set `EnvironmentVariables.PATH` in `LaunchAgent` plists to include `/opt/homebrew/bin` so `betterdisplaycli` is found.
 6. **Display Sleep**: `IOAVServiceCreate` returns `NULL` if the Mac's display is asleep (monitor powered down/asleep). If remote wake is needed, run `caffeinate -u -t 2` before DDC.
+
+---
+
+## Known Limitations
+
+- **Switching *away* from a locked Mac**:
+  - Switching **to** a locked Mac works cleanly (SoftKVM wakes its display via `caffeinate -u -t 5` so the macOS Lock Screen appears on your monitor).
+  - Switching **away** from a **locked** Mac via the web UI or iPad widget will switch the **monitor**, but **cannot** switch the Logitech keyboard or mouse until the Mac is unlocked. This is an intentional macOS Lock Screen security boundary (Secure Input blocks `IOHIDManagerOpen` with `0xE00002E2` on keyboards — and Logitech mice that advertise a keyboard usage for gesture buttons — while the screen is locked), and the destination Mac cannot pull them over because Logitech Easy-Switch devices only maintain one active radio connection at a time.
+  - **Workaround**: Unlock first before switching away, or press the physical Easy-Switch `1 / 2 / 3` key on your keyboard (which still switches the keyboard and automatically pulls the monitor to the destination Mac).
 
 ---
 
