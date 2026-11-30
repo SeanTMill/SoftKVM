@@ -189,15 +189,28 @@ def _set_ddc_with_retry(
     backend: str,
     display_name: str,
     wake: bool = False,
-) -> str:
+    skip_if_same: bool = True,
+) -> tuple[str, bool]:
+    """Switch monitor input via DDC/CI, returning (backend_used, changed).
+
+    When skip_if_same is True, queries VCP 0x60 first and skips the write if the
+    monitor is already on `val` (avoids blanking the screen on a no-op switch).
+    """
     if wake:
         _wake_display()
         time.sleep(0.35)
+    if skip_if_same:
+        try:
+            cur, used = ddc_macos.get_input(backend=backend, display_name=display_name)
+            if cur == val:
+                return used, False
+        except Exception:
+            pass
     try:
-        return ddc_macos.set_input(val, backend=backend, display_name=display_name)
+        return ddc_macos.set_input(val, backend=backend, display_name=display_name), True
     except Exception:
         time.sleep(0.35)
-        return ddc_macos.set_input(val, backend=backend, display_name=display_name)
+        return ddc_macos.set_input(val, backend=backend, display_name=display_name), True
 
 
 def _local_ip() -> str:
@@ -292,11 +305,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
             )
             return
         try:
-            used = ddc_macos.set_input(target_val, backend=args.backend, display_name=args.display)
-            print(
-                f"[{_ts()}] {reason} -> switched {args.display} to {ddc_macos.format_input(target_val)} [via {used}]",
-                flush=True,
+            used, changed = _set_ddc_with_retry(
+                target_val,
+                backend=args.backend,
+                display_name=args.display,
+                wake=False,
             )
+            if changed:
+                print(
+                    f"[{_ts()}] {reason} -> switched {args.display} to {ddc_macos.format_input(target_val)} [via {used}]",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[{_ts()}] {reason} -> skipped {args.display} (already on {ddc_macos.format_input(target_val)}) [via {used}]",
+                    flush=True,
+                )
         except Exception as exc:
             print(f"[{_ts()}] {reason} -> DDC switch error: {exc}", file=sys.stderr, flush=True)
 
@@ -875,8 +899,13 @@ def cmd_server(args: argparse.Namespace) -> int:
                 def _do_ddc():
                     try:
                         val = ddc_macos.parse_input(payload["input"])
-                        used = _set_ddc_with_retry(val, backend=args.backend, display_name=args.display, wake=False)
-                        print(f"[{_ts()}] Local DDC switched {args.display} -> {payload['input']} [via {used}]", flush=True)
+                        used, changed = _set_ddc_with_retry(
+                            val, backend=args.backend, display_name=args.display, wake=False
+                        )
+                        if changed:
+                            print(f"[{_ts()}] Local DDC switched {args.display} -> {payload['input']} [via {used}]", flush=True)
+                        else:
+                            print(f"[{_ts()}] Local DDC skipped {args.display} (already on {payload['input']}) [via {used}]", flush=True)
                     except Exception as exc:
                         print(f"[{_ts()}] Local DDC error: {exc}", file=sys.stderr, flush=True)
                 threading.Thread(target=_do_ddc, daemon=True).start()
@@ -917,6 +946,7 @@ def cmd_agent(args: argparse.Namespace) -> int:
 
     stop = threading.Event()
     last_hub_switch_to_us = [0.0]
+    last_local_kb_trigger = [0.0]
 
     def _on_sig(_sig, _frame):
         stop.set()
@@ -935,16 +965,23 @@ def cmd_agent(args: argparse.Namespace) -> int:
             if now - last_hub_switch_to_us[0] < 5.0 or now - last_post[0] < 3.0:
                 return
             last_post[0] = now
+            last_local_kb_trigger[0] = now
             print(f"[{_ts()}] Keyboard arrived ({label}) -> waking display & triggering hub switch to ch {my_ch}", flush=True)
             if args.dry_run:
                 return
             # 1. Immediately wake display (crucial if Mac was locked/asleep) and pull monitor locally
             try:
-                used = _set_ddc_with_retry(my_input_val, backend=args.backend, display_name=args.display, wake=True)
-                print(f"[{_ts()}] Local wake+DDC switched {args.display} -> {args.input} [via {used}]", flush=True)
+                used, changed = _set_ddc_with_retry(
+                    my_input_val, backend=args.backend, display_name=args.display, wake=True
+                )
+                if changed:
+                    print(f"[{_ts()}] Local wake+DDC switched {args.display} -> {args.input} [via {used}]", flush=True)
+                else:
+                    print(f"[{_ts()}] Local wake+DDC skipped {args.display} (already on {args.input}) [via {used}]", flush=True)
             except Exception as exc:
                 print(f"[{_ts()}] Local wake+DDC warning: {exc}", file=sys.stderr, flush=True)
             # 2. Notify hub with retries (handles Wi-Fi still waking from clamshell sleep)
+            last_local_kb_trigger[0] = time.monotonic()
             headers = {"X-KVM-Token": args.token} if args.token else {}
             for attempt in range(5):
                 try:
@@ -1060,24 +1097,36 @@ def cmd_agent(args: argparse.Namespace) -> int:
                                     print(f"[{_ts()}] DDC error: {exc}", file=sys.stderr, flush=True)
                     else:
                         # This Mac is the destination — wake display (if locked/asleep) & pull monitor!
-                        last_hub_switch_to_us[0] = time.monotonic()
-                        if args.dry_run:
+                        now = time.monotonic()
+                        last_hub_switch_to_us[0] = now
+                        if now - last_local_kb_trigger[0] < 5.0:
+                            print(
+                                f"[{_ts()}] Destination is us (ch {my_ch}) -> already handled by local keyboard trigger",
+                                flush=True,
+                            )
+                        elif args.dry_run:
                             print(
                                 f"[{_ts()}] [dry-run] Destination is us (ch {my_ch}) -> would wake & switch monitor to {args.input}",
                                 flush=True,
                             )
                         else:
                             try:
-                                used = _set_ddc_with_retry(
+                                used, changed = _set_ddc_with_retry(
                                     my_input_val,
                                     backend=args.backend,
                                     display_name=args.display,
                                     wake=True,
                                 )
-                                print(
-                                    f"[{_ts()}] Destination is us (ch {my_ch}) -> switched monitor to {args.input} [via {used}]",
-                                    flush=True,
-                                )
+                                if changed:
+                                    print(
+                                        f"[{_ts()}] Destination is us (ch {my_ch}) -> switched monitor to {args.input} [via {used}]",
+                                        flush=True,
+                                    )
+                                else:
+                                    print(
+                                        f"[{_ts()}] Destination is us (ch {my_ch}) -> skipped monitor (already on {args.input}) [via {used}]",
+                                        flush=True,
+                                    )
                             except Exception as exc:
                                 print(f"[{_ts()}] DDC error: {exc}", file=sys.stderr, flush=True)
         except Exception as exc:
