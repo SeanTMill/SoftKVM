@@ -179,7 +179,11 @@ def _ts() -> str:
 def _wake_display() -> None:
     """Declare user activity to wake a locked/sleeping Mac's external display signal."""
     try:
-        subprocess.run(["caffeinate", "-u", "-t", "5"], capture_output=True, timeout=2)
+        subprocess.Popen(
+            ["caffeinate", "-u", "-t", "5"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     except Exception:
         pass
 
@@ -747,7 +751,7 @@ class KVMHubState:
             except queue.Full:
                 pass
 
-    def trigger_switch(self, channel: int) -> dict:
+    def trigger_switch(self, channel: int, hub_ddc: bool = False) -> dict:
         with self.lock:
             self.active_channel = channel
             self.seq += 1
@@ -758,6 +762,7 @@ class KVMHubState:
                 "active_channel": channel,
                 "input": host_info["input"],
                 "name": host_info["name"],
+                "hub_ddc": hub_ddc,
                 "seq": self.seq,
                 "agents": dict(self.agents),
             }
@@ -835,7 +840,7 @@ def cmd_server(args: argparse.Namespace) -> int:
                 return
 
             if parsed.path.startswith("/switch/"):
-                self._handle_switch(parsed.path)
+                self._handle_switch(parsed)
                 return
 
             if parsed.path == "/events":
@@ -881,34 +886,40 @@ def cmd_server(args: argparse.Namespace) -> int:
                 self._send_json(401, {"error": "unauthorized"})
                 return
             if parsed.path.startswith("/switch/"):
-                self._handle_switch(parsed.path)
+                self._handle_switch(parsed)
                 return
             self._send_json(404, {"error": "not found"})
 
-        def _handle_switch(self, path: str):
-            seg = path.rsplit("/", 1)[-1]
+        def _handle_switch(self, parsed):
+            seg = parsed.path.rsplit("/", 1)[-1]
             if not seg.isdigit() or int(seg) not in hub.hosts:
                 self._send_json(400, {"error": "channel must be 1, 2, or 3"})
                 return
             ch = int(seg)
-            payload = hub.trigger_switch(ch)
+            qs = urllib.parse.parse_qs(parsed.query)
+            ddc_done = qs.get("ddc_done", ["0"])[0] == "1"
+            will_hub_ddc = bool(args.local_ddc and not args.dry_run)
+            payload = hub.trigger_switch(ch, hub_ddc=will_hub_ddc)
             print(f"[{_ts()}] Switch requested -> Ch {ch} ({payload['name']} / {payload['input']})", flush=True)
 
-            # Optionally fire local DDC/CI from the Mac Studio directly
-            if args.local_ddc and not args.dry_run:
-                def _do_ddc():
-                    try:
-                        val = ddc_macos.parse_input(payload["input"])
-                        used, changed = _set_ddc_with_retry(
-                            val, backend=args.backend, display_name=args.display, wake=False
-                        )
-                        if changed:
-                            print(f"[{_ts()}] Local DDC switched {args.display} -> {payload['input']} [via {used}]", flush=True)
-                        else:
-                            print(f"[{_ts()}] Local DDC skipped {args.display} (already on {payload['input']}) [via {used}]", flush=True)
-                    except Exception as exc:
-                        print(f"[{_ts()}] Local DDC error: {exc}", file=sys.stderr, flush=True)
-                threading.Thread(target=_do_ddc, daemon=True).start()
+            # Optionally fire local DDC/CI from the hub Mac directly
+            if will_hub_ddc:
+                if ddc_done:
+                    print(f"[{_ts()}] Local DDC skipped (already handled by agent)", flush=True)
+                else:
+                    def _do_ddc():
+                        try:
+                            val = ddc_macos.parse_input(payload["input"])
+                            used, changed = _set_ddc_with_retry(
+                                val, backend=args.backend, display_name=args.display, wake=False
+                            )
+                            if changed:
+                                print(f"[{_ts()}] Local DDC switched {args.display} -> {payload['input']} [via {used}]", flush=True)
+                            else:
+                                print(f"[{_ts()}] Local DDC skipped {args.display} (already on {payload['input']}) [via {used}]", flush=True)
+                        except Exception as exc:
+                            print(f"[{_ts()}] Local DDC error: {exc}", file=sys.stderr, flush=True)
+                    threading.Thread(target=_do_ddc, daemon=True).start()
 
             self._send_json(200, payload)
 
@@ -970,10 +981,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
             if args.dry_run:
                 return
             # 1. Immediately wake display (crucial if Mac was locked/asleep) and pull monitor locally
+            local_ddc_ok = False
             try:
                 used, changed = _set_ddc_with_retry(
                     my_input_val, backend=args.backend, display_name=args.display, wake=True
                 )
+                local_ddc_ok = True
                 if changed:
                     print(f"[{_ts()}] Local wake+DDC switched {args.display} -> {args.input} [via {used}]", flush=True)
                 else:
@@ -983,9 +996,10 @@ def cmd_agent(args: argparse.Namespace) -> int:
             # 2. Notify hub with retries (handles Wi-Fi still waking from clamshell sleep)
             last_local_kb_trigger[0] = time.monotonic()
             headers = {"X-KVM-Token": args.token} if args.token else {}
+            switch_url = f"{base}/switch/{my_ch}" + ("?ddc_done=1" if local_ddc_ok else "")
             for attempt in range(5):
                 try:
-                    req = urllib.request.Request(f"{base}/switch/{my_ch}", method="POST", headers=headers)
+                    req = urllib.request.Request(switch_url, method="POST", headers=headers)
                     with urllib.request.urlopen(req, timeout=5) as r:
                         r.read()
                     return
@@ -1107,6 +1121,12 @@ def cmd_agent(args: argparse.Namespace) -> int:
                         elif args.dry_run:
                             print(
                                 f"[{_ts()}] [dry-run] Destination is us (ch {my_ch}) -> would wake & switch monitor to {args.input}",
+                                flush=True,
+                            )
+                        elif msg.get("hub_ddc"):
+                            _wake_display()
+                            print(
+                                f"[{_ts()}] Destination is us (ch {my_ch}) -> woke display (hub handling DDC -> {args.input})",
                                 flush=True,
                             )
                         else:
